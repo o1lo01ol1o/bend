@@ -2737,101 +2737,203 @@ function c_units(): Unit[] {
   return [...FL.units.values()];
 }
 
-function c_header(segs: Seg[], clos: string[]): string {
-  const arg = val_new([""], W64);
-  const entries = [...segs, seg_new("IO~emit", BOX, [arg]),
-    seg_new(CLO_APPLY, BOX, [arg, arg])];
-  const cids = new Map<Name, number[]>();
-  const cid = (k: Name, n: number, d = 0) =>
-    cids.set(k, [n > WIDE ? 240 + Math.log2(n) : n, d]);
-  for (const k of FL.srcs.keys()) {
-    for (const c of (tld_of(k) as Bend.ADT).c ?? []) {
-      const lay = lay_node(c.k), n = lay.ks.length;
-      const at = lay_holds(tele_unbind(c.T).ret, lay, k).ks.lastIndexOf("box");
-      cid(c.k, n, at < 0 ? 0 : n - 1 - at);
-    }
-  }
-  done_defs(def_foreign).forEach(([k]) => cid(k, fun_of(k).lays.length));
-  const forky = graph_close(new Set(segs.filter((s) => s.fork)
-    .map((s) => s.fid)), [...segs.flatMap((s) => [...s.refs].map((r) =>
-    [r, s.fid])), ...clos.map((c) => [c, seg_fid(CLO_APPLY)])]);
-  if (entries.some((s) => s.params.length > WIDE)
-    || [...cids.values()].some(([n]) => n > 255)) {
-    die("an arity over " + WIDE);
-  }
-  const defs = [[...cids.keys()].map(cid_mac),
-    [...entries.map((s) => s.fid), "FID_EXIT", "FID_ENTER"]].flatMap((ms) =>
-    ms.length > 65536 ? die("an id over 65535")
-      : ms.map((m, i) => `#define ${m} ${i}`));
-  const resw = Math.max(...entries.map((s) => s.ret.ks.length));
-  const n = Math.max(resw, ...entries.filter((s) => s.frame === null)
-    .map((s) => s.params.length));
-  const reg = (f: string, k = n) => [...Array(k).keys()].map((i) =>
-    f.replaceAll("#", String(i))).join(" ");
-  const ws = reg("r#").split(" ");
-  if (n > 6) {
-    ws.splice(6, 0, "rp");
-  }
-  defs.push(`CONSTV Fid FID_T[] = { ${entries.map((s) => `{ ${[s.params.length,
-    s.frame === null ? 0 : s.params.length - s.frame.at.length,
-    FL.bangs.has(s.def), !forky.has(s.fid)].map(Number).join(", ")} }`)
-    .join(", ")} };`,
-  `CONSTV Cid CID_T[] = { ${[...cids].map(([k, [n, d]]) => `{ ${[n,
-    fact("ctr", k), d].map(Number).join(", ")} }`).join(", ")} };`,
-  `#define STAT_LEN ${FL.img.length}`, `#define WL_RESW ${resw}`,
-  `#define BANGS ${FL.bangs.size}`, `#define WL_BANK Term ${ws.join(", ")};`,
-  "#define WL_LOAD(A, N) do { "
-    + reg("if ((N) <= #) break; r# = e.mem[(A) + #];") + " } while (0);",
-  `#define WL_LAST(X) switch (war) { ${reg("case #: r# = (X); break;")} }`,
-  `#define WL_SAVE(V) ${reg("(V)[#] = r#;", resw)}`,
-  `#define WL_TAKE(V) ${reg("r# = (V)[#];", resw)}`,
-  `#define WL_SIG Env e, DEV Term* sp, u32 seq, u32 rn, Term ${ws.join(
-    ", Term ")}`, `#define WL_ALL e, sp, seq, rn, ${ws.join(", ")}`,
-  `#define WL_TABLE ${entries.map((s) => `WL_X(${s.fid})`).join(" ")
-    } WL_X(FID_EXIT)`, `#define MAIN_FID ${seg_fid("main")}`,
-  `#define BLK_SHR ${Number(fact("type", "Array"))}`);
-  return [defs.join("\n"), ...[...FL.tabs].map(([r, i]) =>
-    `CONSTV u64 TAB_${i}[] = { ${r} };`)].join("\n\n");
-}
+export type CEntry = {
+  fid: string;
+  def: Name;
+  arity: number;
+  resw: number;
+  bangs: boolean;
+  nofk: boolean;
+};
+
+export type CCid = {
+  name: Name;
+  mac: string;
+  arity: number;
+  hot: boolean;
+  spine: number;
+};
+
+export type CSeg = {
+  fid: string;
+  def: Name;
+  base: boolean;
+  native: boolean;
+  dev: boolean;
+  head?: string;
+  refs: string[];
+  lines: string[];
+};
+
+export type CProgram = {
+  segs: CSeg[];
+  spins: CSeg[];
+  entries: CEntry[];
+  cids: CCid[];
+  img: string[];
+  tabs: [string, number][];
+  resw: number;
+  regN: number;
+  ws: string[];
+  bangs: number;
+  mainFid: string;
+  ioEmitFid: string;
+  cloApplyFid: string;
+  blkShr: number;
+  reqs: string;
+  raw: string[];
+};
 
 // The output wrapper's elaboration, apart, so a restored book can replay it
 export function prepare_book(book: Bend.Book, target: "js" | "c"): Bend.Book {
   return main_pure(book, target === "js");
 }
 
-export function compile_book(book: Bend.Book): string {
+export function c_program(book: Bend.Book): CProgram {
   FL = file_new(prepare_book(book, "c"), false);
-  file_book(["main", ...RUNTIME_ADTS]);
-  const us = c_units();
-  const all = us.flatMap((u) => u.segs);
-  const clos = us.flatMap((u) => [...u.clos]);
-  const edges = all.flatMap((s) => [...s.refs].map((r) => [s.fid, r]));
-  const reach = (from: string[]) => graph_close(new Set(from), edges);
-  const live = reach(["main", ...FL.fids].map(seg_fid));
-  const wide = [...FL.bangs].some((k) => fun_of(k).live.some(([, , A]) =>
-    ty_holds(A, { tags: "ADT Typ Qua Min Eql", not: true })));
-  const dev = reach([...[...FL.bangs].map(seg_fid), ...wide ? clos : []]);
-  const segs = all.filter((s) => !s.native && live.has(s.fid));
-  const spins = all.filter((s) => s.native && live.has(s.fid));
-  const tabs = c_header(segs, clos);
+  try {
+    file_book(["main", ...RUNTIME_ADTS]);
+    const us = c_units();
+    const all = us.flatMap((u) => u.segs);
+    const clos = us.flatMap((u) => [...u.clos]);
+    const edges = all.flatMap((s) => [...s.refs].map((r) => [s.fid, r]));
+    const reach = (from: string[]) => graph_close(new Set(from), edges);
+    const live = reach(["main", ...FL.fids].map(seg_fid));
+    const wide = [...FL.bangs].some((k) => fun_of(k).live.some(([, , A]) =>
+      ty_holds(A, { tags: "ADT Typ Qua Min Eql", not: true })));
+    const dev = reach([...[...FL.bangs].map(seg_fid), ...wide ? clos : []]);
+    const segs = all.filter((s) => !s.native && live.has(s.fid));
+    const spins = all.filter((s) => s.native && live.has(s.fid));
+    const arg = val_new([""], W64);
+    const rawEntries = [...segs, seg_new("IO~emit", BOX, [arg]),
+      seg_new(CLO_APPLY, BOX, [arg, arg])];
+    const cidsMap = new Map<Name, [number, number]>();
+    const cidAdd = (k: Name, n: number, d = 0) =>
+      cidsMap.set(k, [n > WIDE ? 240 + Math.log2(n) : n, d]);
+    for (const k of FL.srcs.keys()) {
+      for (const c of (tld_of(k) as Bend.ADT).c ?? []) {
+        const lay = lay_node(c.k), n = lay.ks.length;
+        const at = lay_holds(tele_unbind(c.T).ret, lay, k).ks.lastIndexOf("box");
+        cidAdd(c.k, n, at < 0 ? 0 : n - 1 - at);
+      }
+    }
+    done_defs(def_foreign).forEach(([k]) => cidAdd(k, fun_of(k).lays.length));
+    const forky = graph_close(new Set(segs.filter((s) => s.fork)
+      .map((s) => s.fid)), [...segs.flatMap((s) => [...s.refs].map((r) =>
+      [r, s.fid])), ...clos.map((c) => [c, seg_fid(CLO_APPLY)])]);
+    if (rawEntries.some((s) => s.params.length > WIDE)
+      || [...cidsMap.values()].some(([n]) => n > 255)) {
+      die("an arity over " + WIDE);
+    }
+    const cids: CCid[] = [...cidsMap].map(([name, [arity, spine]]) => ({
+      name, mac: cid_mac(name), arity, hot: fact("ctr", name), spine,
+    }));
+    const entries: CEntry[] = rawEntries.map((s) => ({
+      fid: s.fid,
+      def: s.def,
+      arity: s.params.length,
+      resw: s.frame === null ? 0 : s.params.length - s.frame.at.length,
+      bangs: FL.bangs.has(s.def),
+      nofk: !forky.has(s.fid),
+    }));
+    const resw = Math.max(...rawEntries.map((s) => s.ret.ks.length));
+    const regN = Math.max(resw, ...rawEntries.filter((s) => s.frame === null)
+      .map((s) => s.params.length));
+    const ws = [...Array(regN).keys()].map((i) => "r" + i);
+    if (regN > 6) {
+      ws.splice(6, 0, "rp");
+    }
+    const isBase = (def: Name) => {
+      const root = def.includes("$") ? def.slice(0, def.indexOf("$")) : def;
+      return FL.book.tlds[root]?.b === true;
+    };
+    const cSegs: CSeg[] = segs.map((seg) => ({
+      fid: seg.fid,
+      def: seg.def,
+      base: isBase(seg.def),
+      native: false,
+      dev: dev.has(seg.fid),
+      refs: [...seg.refs],
+      lines: [`  WL_CASE(${seg.fid})`, ...seg_text([...seg_take(seg),
+        "WL_OPEN", ...seg.spin ? ["WL_SPIN", ...seg.lines, "WL_SPUN"]
+          : seg.lines], 2), "  }}"],
+    }));
+    const cSpins: CSeg[] = spins.map((seg) => ({
+      fid: seg.fid,
+      def: seg.def,
+      base: isBase(seg.def),
+      native: true,
+      dev: dev.has(seg.fid),
+      head: seg.head,
+      refs: [...seg.refs],
+      lines: seg.lines,
+    }));
+    const reqs = [...FL.effs.values()].map(([m, src]) => c_ids(src, m)).join("");
+    // emitted C names no ids, so only the runtime is scanned
+    const raw = c_ids(runtime_c("\0", "\0", "\0", "\0")).split("\0");
+    return {
+      segs: cSegs,
+      spins: cSpins,
+      entries,
+      cids,
+      img: FL.img,
+      tabs: [...FL.tabs],
+      resw,
+      regN,
+      ws,
+      bangs: FL.bangs.size,
+      mainFid: seg_fid("main"),
+      ioEmitFid: seg_fid("IO~emit"),
+      cloApplyFid: seg_fid(CLO_APPLY),
+      blkShr: Number(fact("type", "Array")),
+      reqs,
+      raw,
+    };
+  } finally {
+    // keep nothing memoized: clang may run next while this process waits
+    FL = file_new(book, false);
+  }
+}
+
+function c_header(p: CProgram): string {
+  const defs = [p.cids.map((c) => c.mac),
+    [...p.entries.map((s) => s.fid), "FID_EXIT", "FID_ENTER"]].flatMap((ms) =>
+    ms.length > 65536 ? die("an id over 65535")
+      : ms.map((m, i) => `#define ${m} ${i}`));
+  const reg = (f: string, k = p.regN) => [...Array(k).keys()].map((i) =>
+    f.replaceAll("#", String(i))).join(" ");
+  defs.push(`CONSTV Fid FID_T[] = { ${p.entries.map((s) => `{ ${[s.arity,
+    s.resw, s.bangs, s.nofk].map(Number).join(", ")} }`)
+    .join(", ")} };`,
+  `CONSTV Cid CID_T[] = { ${p.cids.map((c) => `{ ${[c.arity,
+    c.hot, c.spine].map(Number).join(", ")} }`).join(", ")} };`,
+  `#define STAT_LEN ${p.img.length}`, `#define WL_RESW ${p.resw}`,
+  `#define BANGS ${p.bangs}`, `#define WL_BANK Term ${p.ws.join(", ")};`,
+  "#define WL_LOAD(A, N) do { "
+    + reg("if ((N) <= #) break; r# = e.mem[(A) + #];") + " } while (0);",
+  `#define WL_LAST(X) switch (war) { ${reg("case #: r# = (X); break;")} }`,
+  `#define WL_SAVE(V) ${reg("(V)[#] = r#;", p.resw)}`,
+  `#define WL_TAKE(V) ${reg("r# = (V)[#];", p.resw)}`,
+  `#define WL_SIG Env e, DEV Term* sp, u32 seq, u32 rn, Term ${p.ws.join(
+    ", Term ")}`, `#define WL_ALL e, sp, seq, rn, ${p.ws.join(", ")}`,
+  `#define WL_TABLE ${p.entries.map((s) => `WL_X(${s.fid})`).join(" ")
+    } WL_X(FID_EXIT)`, `#define MAIN_FID ${p.mainFid}`,
+  `#define BLK_SHR ${p.blkShr}`);
+  return [defs.join("\n"), ...p.tabs.map(([r, i]) =>
+    `CONSTV u64 TAB_${i}[] = { ${r} };`)].join("\n\n");
+}
+
+export function compile_book(book: Bend.Book): string {
+  const p = c_program(book);
+  const tabs = c_header(p);
   // a spin may call one defined after it
-  const img = [`CONSTV u64 STAT_IMG[] = { ${FL.img.join(", ") || 0} };`,
-    spins.map((s) => s.head + ";").join("\n"),
-    ...spins.map((s) => s.lines.join("\n"))].join("\n\n");
-  const text = segs.map((seg) => {
-    const out = [`  WL_CASE(${seg.fid})`, ...seg_text([...seg_take(seg),
-      "WL_OPEN", ...seg.spin ? ["WL_SPIN", ...seg.lines, "WL_SPUN"]
-        : seg.lines], 2), "  }}"];
-    return (dev.has(seg.fid) ? out : ["#if !DEVICE", ...out, "#endif"])
-      .join("\n");
-  }).join("\n\n");
-  const reqs = [...FL.effs.values()].map(([m, src]) => c_ids(src, m)).join("");
-  // emitted C names no ids, so only the runtime is scanned
-  const raw = c_ids(runtime_c("\0", "\0", "\0", "\0")).split("\0");
-  const c = String.raw({ raw }, tabs, img, text, reqs);
-  // keep nothing memoized: clang may run next while this process waits
-  FL = file_new(book, false);
-  return c;
+  const img = [`CONSTV u64 STAT_IMG[] = { ${p.img.join(", ") || 0} };`,
+    p.spins.map((s) => s.head + ";").join("\n"),
+    ...p.spins.map((s) => s.lines.join("\n"))].join("\n\n");
+  const text = p.segs.map((seg) =>
+    (seg.dev ? seg.lines : ["#if !DEVICE", ...seg.lines, "#endif"]).join("\n"))
+    .join("\n\n");
+  return String.raw({ raw: p.raw }, tabs, img, text, p.reqs);
 }
 
 // JS
