@@ -1396,6 +1396,20 @@ export function write_split_dir(
   }
 }
 
+function hasOnPath(exe: string): boolean {
+  const dirs = (process.env.PATH ?? "").split(path.delimiter);
+  for (const d of dirs) {
+    if (!d) continue;
+    try {
+      fs.accessSync(path.join(d, exe), fs.constants.X_OK);
+      return true;
+    } catch {
+      // keep searching
+    }
+  }
+  return false;
+}
+
 // Compiles a split C directory in parallel across CPU cores and links `bin`,
 // mirroring single-file cli_build's GPU, Objective-C, X11, and ALSA rules.
 export async function build_split_dir(
@@ -1470,6 +1484,30 @@ export async function build_split_dir(
     .map((e) => e.src);
 
   const jobs = Math.max(1, Math.min(ordered.length, os.availableParallelism()));
+  // Enable ThinLTO when supported (Apple ld64 on macOS, ld.lld on Linux) so
+  // hot cross-module spin_* functions inline across translation units at -O3.
+  const thinLto =
+    process.env.BEND_SPLIT_NO_LTO !== "1" && (mac || hasOnPath("ld.lld"));
+  const pchFlags = thinLto ? ["-std=c11", "-O3", "-flto=thin"] : ["-std=c11", "-O3"];
+  const tuFlags = thinLto
+    ? ["-std=c11", "-O3", "-flto=thin"]
+    : ["-std=c11", "-O3", "-mllvm", "-enable-tail-merge=false"];
+
+  const pch = path.join(dir, "bend_rt.h.pch");
+  if (
+    (await runProc(cc, [
+      ...pchFlags,
+      "-w",
+      "-x",
+      "c-header",
+      path.join(dir, "bend_rt.h"),
+      "-o",
+      pch,
+    ])) !== 0
+  ) {
+    throw "Error: " + path.basename(cc) + " failed to precompile bend_rt.h";
+  }
+
   const objs = ordered.map((s) => path.join(dir, s + ".o"));
   let next = 0;
   let failed: string | null = null;
@@ -1478,18 +1516,10 @@ export async function build_split_dir(
       const i = next++;
       if (i >= ordered.length) return;
       const src = ordered[i];
-      const extra = src === "bend_rt.c" ? [...objc, ...rtGpuCompile] : [];
-      const args = [
-        ...extra,
-        "-std=c11",
-        "-O3",
-        "-mllvm",
-        "-enable-tail-merge=false",
-        "-c",
-        path.join(dir, src),
-        "-o",
-        objs[i],
-      ];
+      const args =
+        src === "bend_rt.c"
+          ? [...objc, ...rtGpuCompile, ...tuFlags, "-I", dir, "-w", "-c", path.join(dir, src), "-o", objs[i]]
+          : [...tuFlags, "-I", dir, "-include-pch", pch, "-w", "-c", path.join(dir, src), "-o", objs[i]];
       const code = await runProc(cc, args);
       if (code !== 0 && failed === null) {
         failed = src;
@@ -1507,8 +1537,28 @@ export async function build_split_dir(
     throw "Error: " + path.basename(cc) + " failed to compile " + failed;
   }
 
+  const ltoLinkArgs = !thinLto
+    ? []
+    : mac
+      ? [
+          "-O3",
+          "-flto=thin",
+          "-Wl,-mllvm,-enable-tail-merge=false",
+          "-Wl,-mllvm,-import-instr-limit=300",
+        ]
+      : [
+          "-O3",
+          "-flto=thin",
+          "-fuse-ld=lld",
+          "-Wl,--lto-O3",
+          `-Wl,--thinlto-jobs=${jobs}`,
+          "-Wl,-mllvm,-enable-tail-merge=false",
+          "-Wl,-mllvm,-import-instr-limit=300",
+        ];
+
   const linkArgs = [
     ...(objc.length > 0 ? ["-fobjc-arc", "-fmodules"] : []),
+    ...ltoLinkArgs,
     ...objs,
     "-lpthread",
     "-lm",
