@@ -404,19 +404,13 @@ function splitRuntime(raw: readonly string[]): SplitRuntime {
   );
 
   // 3. Slice raw[1]: extract host-only Err section and the 7 non-inline functions
-  const errHostBlock = mustSliceBetween(
-    r1,
-    "static const char* ERR_TEXT[] =",
-    "\n#define err_spun(e, n) 0",
-    "err host block",
-  );
-  const errTrapBlock = mustSliceBetween(
-    r1,
-    "// Flush if free, report the fault, then re-raise its signal.\n",
-    "\n#endif\n",
-    "err_trap block",
-  );
-  let errImpl = errHostBlock + "\n\n" + errTrapBlock + "\n";
+  let errImpl =
+    mustSliceBetween(
+      r1,
+      "static const char* ERR_TEXT[] =",
+      "\n#endif\n",
+      "err host block",
+    ) + "\n";
   errImpl = mustReplace(
     errImpl,
     "OUTLINE void err_fail(const char* msg) {",
@@ -439,7 +433,7 @@ function splitRuntime(raw: readonly string[]): SplitRuntime {
   let headerBody = mustReplace(
     r1,
     fullErrIf + "\n#endif\n",
-    "#define err_spun(e, n) 0\n",
+    "",
     "Err #if DEVICE replacement",
   );
   const spinsMarkIdx = headerBody.lastIndexOf("// Spins\n");
