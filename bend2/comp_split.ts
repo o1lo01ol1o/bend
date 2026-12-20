@@ -447,7 +447,7 @@ function splitRuntime(raw: readonly string[]): SplitRuntime {
   let headerBody = mustReplace(
     r1,
     fullErrIf + "\n#endif\n",
-    "",
+    "#define err_spun(e, n) 0\n",
     "Err #if DEVICE replacement",
   );
   const spinsMarkIdx = headerBody.lastIndexOf("// Spins\n");
