@@ -1116,11 +1116,15 @@ function renderBendDevC(p: Comp.CProgram, ids: IdTable): string {
       .filter(([, i]) => scanned.tabs.has(`TAB_${i}`))
       .map(([r, i]) => `CONSTV u64 TAB_${i}[] = { ${r} };`),
   ].join("\n\n");
+  // #if DEVICE never reads STAT_IMG (the host copies STAT_IMG into CORPUS at
+  // H + STAT_OFF before launching the GPU kernel), so omit the potentially
+  // multi-megabyte literal array from bend_dev.c / BEND_SRC[].
   const img = [
-    `CONSTV u64 STAT_IMG[] = { ${p.img.join(", ") || 0} };`,
     devSpins.map((s) => s.head + ";").join("\n"),
     ...devSpins.map((s) => s.lines.join("\n")),
-  ].join("\n\n");
+  ]
+    .filter((s) => s.length > 0)
+    .join("\n\n");
   const text = devSegs.map((s) => s.lines.join("\n")).join("\n\n");
   const body = String.raw({ raw: p.raw }, tabs, img, text, "");
   // Guard so accidental host compilation of *.c yields a harmless empty TU.
@@ -1444,9 +1448,10 @@ export async function build_split_dir(
     : mac
       ? ["-DBEND_METAL=1"]
       : ["-DBEND_CUDA=1", "-I" + cuda + "/include"];
-  const gpuLink =
-    !bangs || mac
-      ? []
+  const gpuLink = !bangs
+    ? []
+    : mac
+      ? ["-framework", "Metal", "-framework", "Foundation"]
       : ["-L" + cuda + "/lib64", "-L" + cuda + "/lib", "-lcuda", "-lnvrtc"];
   const env = { ...process.env, BENDRTS: "" };
 
