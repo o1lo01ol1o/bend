@@ -4,7 +4,10 @@
 // Compiles a checked Book into a directory of C translation units:
 //   bend_rt.h      shared host runtime header (types, shape macros, inline helpers)
 //   bend_rt.c      non-inline host runtime, IO event loop, foreign C effects, main
-//   bend_tables.c  FID_T, CID_T, STAT_IMG, TAB_*, wl_tab, runtime WL_CASE entries
+//   bend_tables.c  FID_T, CID_T, TAB_*, wl_tab
+//   bend_entry.c   runtime WL_CASE entries (FID_ENTER, IO~emit, Clo~apply, FID_EXIT, DEAD)
+//   bend_stat.c    STAT_IMG static heap image (via #embed "bend_stat.bin" when non-empty)
+//   bend_stat.bin  raw little-endian u64 bytes for STAT_IMG (when non-empty)
 //   bend_dev.c     device-only runtime + dev-reachable segs/spins (when BANGS > 0)
 //   m_<mod>.c      per-module (and sharded) spins + WL_CASE segments with minimal decls
 //   bend_ids.json  canonical CID/FID slot assignments for stable incremental rebuilds
@@ -32,11 +35,12 @@ export interface SplitIds {
 export interface SplitOptions {
   readonly prevIds?: SplitIds;
   readonly maxShardLines?: number;
+  readonly maxShardBytes?: number;
   readonly maxShardSegs?: number;
 }
 
 export interface SplitOutput {
-  readonly files: ReadonlyMap<string, string>;
+  readonly files: ReadonlyMap<string, string | Uint8Array>;
   readonly sources: readonly string[];
   readonly ids: SplitIds;
   readonly bangs: number;
@@ -73,8 +77,9 @@ type SplitRuntime = {
 // Constants
 // =========
 
-const DEFAULT_MAX_SHARD_LINES = 100_000;
-const DEFAULT_MAX_SHARD_SEGS = 400;
+const DEFAULT_MAX_SHARD_LINES = 30_000;
+const DEFAULT_MAX_SHARD_BYTES = 1_000_000;
+const DEFAULT_MAX_SHARD_SEGS = 120;
 const MAX_ID_SLOTS = 65_536;
 const MAX_STEM_LEN = 112;
 
@@ -96,13 +101,16 @@ const RESERVED_FILES = new Set([
   "bend_rt.h",
   "bend_rt.c",
   "bend_tables.c",
+  "bend_entry.c",
+  "bend_stat.c",
+  "bend_stat.bin",
   "bend_dev.c",
   "bend_ids.json",
   "bend_manifest.json",
 ]);
 
 export const GENERATED_FILE_RE =
-  /^(?:bend_rt\.[ch]|bend_tables\.c|bend_dev\.c|bend_ids\.json|m_[A-Za-z0-9_]+\.c)$/;
+  /^(?:bend_rt\.[ch]|bend_tables\.c|bend_entry\.c|bend_stat\.(?:c|bin)|bend_dev\.c|bend_ids\.json|m_[A-Za-z0-9_]+\.c)$/;
 
 const ID_SCAN_RE = /\b(?:CID|FID|TAB)_[A-Za-z0-9_]+\b/g;
 
@@ -537,13 +545,31 @@ function sanitizeStem(modKey: string): string {
   return "m_" + clean;
 }
 
+function segByteLen(seg: Comp.CSeg): number {
+  let bytes = 0;
+  for (let i = 0; i < seg.lines.length; i += 1) {
+    bytes += seg.lines[i].length + 1;
+  }
+  return bytes;
+}
+
 function buildShards(
   p: Comp.CProgram,
   maxShardLines: number,
+  maxShardBytes: number,
   maxShardSegs: number,
 ): Shard[] {
-  // Partition spins and segs by Bend module, preserving root-def locality.
-  type Group = { root: string; spins: Comp.CSeg[]; segs: Comp.CSeg[]; lines: number; count: number };
+  // Partition spins and segs by Bend module, preserving root-def locality
+  // while sub-sharding oversized root-def groups so a single huge continuation
+  // does not drag dozens of sibling continuations onto one CPU core.
+  type Group = {
+    root: string;
+    spins: Comp.CSeg[];
+    segs: Comp.CSeg[];
+    lines: number;
+    bytes: number;
+    count: number;
+  };
   const byMod = new Map<string, Map<string, Group>>();
 
   const addItem = (seg: Comp.CSeg) => {
@@ -556,7 +582,7 @@ function buildShards(
     const root = segRootDef(seg);
     let group = groups.get(root);
     if (group === undefined) {
-      group = { root, spins: [], segs: [], lines: 0, count: 0 };
+      group = { root, spins: [], segs: [], lines: 0, bytes: 0, count: 0 };
       groups.set(root, group);
     }
     if (seg.native) {
@@ -565,6 +591,7 @@ function buildShards(
       group.segs.push(seg);
     }
     group.lines += seg.lines.length;
+    group.bytes += segByteLen(seg);
     group.count += 1;
   };
 
@@ -577,25 +604,58 @@ function buildShards(
 
   for (const modKey of sortedMods) {
     const groups = [...byMod.get(modKey)!.values()];
-    const buckets: { spins: Comp.CSeg[]; segs: Comp.CSeg[]; lines: number; count: number }[] = [];
-    let cur = { spins: [] as Comp.CSeg[], segs: [] as Comp.CSeg[], lines: 0, count: 0 };
+    type Bucket = { spins: Comp.CSeg[]; segs: Comp.CSeg[]; lines: number; bytes: number; count: number };
+    const buckets: Bucket[] = [];
+    let cur: Bucket = { spins: [], segs: [], lines: 0, bytes: 0, count: 0 };
+
+    const flush = () => {
+      if (cur.count > 0) {
+        buckets.push(cur);
+        cur = { spins: [], segs: [], lines: 0, bytes: 0, count: 0 };
+      }
+    };
+
+    const exceeds = (b: Bucket, lines: number, bytes: number, count: number): boolean =>
+      b.count > 0 &&
+      (b.lines + lines > maxShardLines ||
+        b.bytes + bytes > maxShardBytes ||
+        b.count + count > maxShardSegs);
 
     for (const group of groups) {
-      if (
-        cur.count > 0 &&
-        (cur.lines + group.lines > maxShardLines || cur.count + group.count > maxShardSegs)
-      ) {
-        buckets.push(cur);
-        cur = { spins: [], segs: [], lines: 0, count: 0 };
+      const groupOversized =
+        group.count > 1 &&
+        (group.lines > maxShardLines ||
+          group.bytes > maxShardBytes ||
+          group.count > maxShardSegs);
+
+      if (groupOversized) {
+        flush();
+        const items: Comp.CSeg[] = [...group.spins, ...group.segs];
+        for (const item of items) {
+          const itemLines = item.lines.length;
+          const itemBytes = segByteLen(item);
+          if (exceeds(cur, itemLines, itemBytes, 1)) {
+            flush();
+          }
+          if (item.native) cur.spins.push(item);
+          else cur.segs.push(item);
+          cur.lines += itemLines;
+          cur.bytes += itemBytes;
+          cur.count += 1;
+        }
+        continue;
+      }
+
+      if (exceeds(cur, group.lines, group.bytes, group.count)) {
+        flush();
       }
       cur.spins.push(...group.spins);
       cur.segs.push(...group.segs);
       cur.lines += group.lines;
+      cur.bytes += group.bytes;
       cur.count += group.count;
     }
-    if (cur.count > 0) {
-      buckets.push(cur);
-    }
+    flush();
 
     // Check EVERY candidate shard filename against usedFiles so neither
     // sanitized-name collisions nor Foo_0 vs sharded Foo_0 can ever alias.
@@ -704,7 +764,9 @@ function renderBendRtH(p: Comp.CProgram, rt: SplitRuntime, ids: IdTable): string
     "",
     shapeMacros(p, ids),
     "",
-    "typedef Term (PRESERVE(preserve_none) *WlFn)(WL_SIG);",
+    "typedef PRESERVE(preserve_none) Term WlFnSig(WL_SIG);",
+    "#define WL_DECL BEND_VIS __attribute__((noinline)) WlFnSig",
+    "typedef WlFnSig *WlFn;",
     "",
     "// External runtime globals, tables, and non-inline functions",
     "extern BEND_VIS u32 KEEP_WORDS;",
@@ -713,9 +775,8 @@ function renderBendRtH(p: Comp.CProgram, rt: SplitRuntime, ids: IdTable): string
     "extern BEND_VIS const Fid FID_T[];",
     "extern BEND_VIS const Cid CID_T[];",
     "extern BEND_VIS const WlFn wl_tab[];",
-    "extern BEND_VIS const u64 STAT_IMG[];",
-    "extern WL_FN WL_FID_ENTER(WL_SIG);",
-    "extern WL_FN WL_FID_EXIT(WL_SIG);",
+    "extern WL_DECL WL_FID_ENTER;",
+    "extern WL_DECL WL_FID_EXIT;",
     "extern BEND_RT_OUTLINE void err_fail(const char* msg);",
     "extern BEND_VIS void err_post(u64* H, u32 code);",
     "extern BEND_RT_OUTLINE void heap_hand(Env e, u32 cls);",
@@ -753,10 +814,125 @@ function emitIdDefines(
   return out;
 }
 
-function renderBendTablesC(p: Comp.CProgram, rt: SplitRuntime, ids: IdTable): string {
+// Compute compile-time STAT_OFF matching bend_rt.h macros so bend_stat.bin
+// can be verified by _Static_assert in bend_stat.c.
+function computeStatOff(resw: number): bigint {
+  const LINE = 16n;
+  const PAGE_LEN = 128n;
+  const CUBE = 128n * 128n;
+  const NCLS_ALL = 32n;
+  const RING_WORDS = (1n << 10n) + 2n;
+  const STAK_LEN = 1n << 11n;
+  const H_ROOT_WORD = 4n * LINE;
+  const H_BANK = H_ROOT_WORD + BigInt(resw);
+  const pageUp = (n: bigint): bigint => (n + PAGE_LEN - 1n) & ~(PAGE_LEN - 1n);
+  const ALC_OFF = pageUp(H_BANK + 3n * NCLS_ALL);
+  const RING_OFF = ALC_OFF + CUBE * 2n * NCLS_ALL;
+  const STAK_OFF = RING_OFF + CUBE * RING_WORDS;
+  return STAK_OFF + CUBE * STAK_LEN;
+}
+
+const STAT_UINT_RE = /^(?:\(u(?:32|64)\))?(\d+)(?:ull|u)?$/;
+const STAT_PAK_RE = /^term_pak\((CID_[A-Za-z0-9_]+),\s*(\d+)(?:ull|u)?\)$/;
+const STAT_CTR_OFF_RE =
+  /^term_ctr\((CID_[A-Za-z0-9_]+),\s*STAT_OFF\s*\+\s*(\d+)(?:ull|u)?\)$/;
+const STAT_CTR_ABS_RE = /^term_ctr\((CID_[A-Za-z0-9_]+),\s*(\d+)(?:ull|u)?\)$/;
+
+const U64_MAX = (1n << 64n) - 1n;
+const LOC_MAX = (1n << 40n) - 1n;
+
+// Encodes p.img into raw little-endian u64 bytes for #embed "bend_stat.bin".
+// Returns null if empty or if any entry has an unrecognized expression shape,
+// causing renderBendStat to fall back to a standard C initializer array.
+function encodeStatImg(
+  img: readonly string[],
+  cids: ReadonlyMap<string, number>,
+  resw: number,
+): { bytes: Uint8Array; statOff: bigint } | null {
+  if (img.length === 0) return null;
+  const statOff = computeStatOff(resw);
+  const buf = Buffer.allocUnsafe(img.length * 8);
+  for (let i = 0; i < img.length; i += 1) {
+    const s = img[i].trim();
+    let val: bigint;
+    let m: RegExpExecArray | null;
+    if ((m = STAT_UINT_RE.exec(s)) !== null) {
+      val = BigInt(m[1]);
+      if (val < 0n || val > U64_MAX) return null;
+    } else if ((m = STAT_PAK_RE.exec(s)) !== null) {
+      const cid = cids.get(m[1]);
+      if (cid === undefined) return null;
+      const loc = BigInt(m[2]);
+      if (loc < 0n || loc > LOC_MAX) return null;
+      val = (1n << 56n) | (BigInt(cid) << 40n) | loc;
+    } else if ((m = STAT_CTR_OFF_RE.exec(s)) !== null) {
+      const cid = cids.get(m[1]);
+      if (cid === undefined) return null;
+      const loc = statOff + BigInt(m[2]);
+      if (loc < 0n || loc > LOC_MAX) return null;
+      val = (2n << 56n) | (BigInt(cid) << 40n) | loc;
+    } else if ((m = STAT_CTR_ABS_RE.exec(s)) !== null) {
+      const cid = cids.get(m[1]);
+      if (cid === undefined) return null;
+      const loc = BigInt(m[2]);
+      if (loc < 0n || loc > LOC_MAX) return null;
+      val = (2n << 56n) | (BigInt(cid) << 40n) | loc;
+    } else {
+      return null;
+    }
+    buf.writeBigUInt64LE(val, i * 8);
+  }
+  return { bytes: buf, statOff };
+}
+
+function renderBendStat(
+  p: Comp.CProgram,
+  ids: IdTable,
+): { cSource: string; binBytes: Uint8Array | null } {
+  const encoded = encodeStatImg(p.img, ids.cids, p.resw);
+  if (encoded !== null) {
+    const digest = crypto.createHash("sha256").update(encoded.bytes).digest("hex");
+    const cSource = [
+      '#include "bend_rt.h"',
+      "",
+      `/* bend_stat.bin sha256: ${digest} */`,
+      "#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__",
+      '#error "bend_stat.bin requires a little-endian host"',
+      "#endif",
+      `_Static_assert(STAT_OFF == ${encoded.statOff}ull, "STAT_OFF mismatch with bend_stat.bin");`,
+      '_Static_assert(TAG_PAK == 1ull && TAG_CTR == 2ull, "TAG constants mismatch with bend_stat.bin");',
+      '_Static_assert(term_make(TAG_CTR, 1ull, 2ull) == ((2ull << 56) | (1ull << 40) | 2ull), "term_make layout mismatch");',
+      '_Static_assert(sizeof(u64) == 8, "u64 size mismatch");',
+      "",
+      "#pragma clang diagnostic push",
+      '#pragma clang diagnostic ignored "-Wc23-extensions"',
+      "BEND_VIS _Alignas(u64) const unsigned char STAT_IMG[] = {",
+      '#embed "bend_stat.bin"',
+      "};",
+      "#pragma clang diagnostic pop",
+      "",
+      '_Static_assert(sizeof(STAT_IMG) == (size_t)STAT_LEN * sizeof(u64), "bend_stat.bin length mismatch");',
+      "",
+    ].join("\n");
+    return { cSource, binBytes: encoded.bytes };
+  }
+
   const scanned = newScannedIds();
-  scanTextInto(rt.runtimeSegs, scanned);
   scanLinesInto(p.img, scanned);
+  const idDefs = emitIdDefines(scanned.cids, scanned.fids, ids);
+  const cSource = [
+    '#include "bend_rt.h"',
+    "",
+    ...idDefs,
+    ...(idDefs.length > 0 ? [""] : []),
+    `BEND_VIS const u64 STAT_IMG[] = { ${p.img.join(", ") || 0} };`,
+    "",
+  ].join("\n");
+  return { cSource, binBytes: null };
+}
+
+function renderBendTablesC(p: Comp.CProgram, ids: IdTable): string {
+  const scanned = newScannedIds();
   for (const [r] of p.tabs) {
     scanTextInto(r, scanned);
   }
@@ -772,7 +948,9 @@ function renderBendTablesC(p: Comp.CProgram, rt: SplitRuntime, ids: IdTable): st
   }
 
   const exitSlot = ids.fids.get("FID_EXIT")!;
-  const fwdDecls = p.entries.map((e) => `extern WL_FN WL_${e.fid}(WL_SIG);`);
+  const fwdDecls = p.entries
+    .filter((e) => !HEADER_IDS.has(e.fid))
+    .map((e) => `extern WL_DECL WL_${e.fid};`);
   const fidRows = entryBySlot.map((e) =>
     e === null
       ? "{ 0, 0, 0, 0 }"
@@ -794,14 +972,26 @@ function renderBendTablesC(p: Comp.CProgram, rt: SplitRuntime, ids: IdTable): st
     ...idDefs,
     ...(idDefs.length > 0 ? [""] : []),
     ...fwdDecls,
-    "WL_FN WL_FID_DEAD(WL_SIG);",
+    "extern WL_DECL WL_FID_DEAD;",
     "",
     `BEND_VIS const Fid FID_T[${ids.wlTabLen}] = { ${fidRows.join(", ")} };`,
     `BEND_VIS const Cid CID_T[${ids.cidLen}] = { ${cidRows.join(", ")} };`,
-    `BEND_VIS const u64 STAT_IMG[] = { ${p.img.join(", ") || 0} };`,
     ...tabDefs,
     `BEND_VIS const WlFn wl_tab[${ids.wlTabLen}] = { ${wlTabRows.join(", ")} };`,
     "",
+  ].join("\n");
+}
+
+function renderBendEntryC(rt: SplitRuntime, ids: IdTable): string {
+  const scanned = newScannedIds();
+  scanTextInto(rt.runtimeSegs, scanned);
+  const idDefs = emitIdDefines(scanned.cids, scanned.fids, ids);
+
+  return [
+    '#include "bend_rt.h"',
+    "",
+    ...idDefs,
+    ...(idDefs.length > 0 ? [""] : []),
     HOST_SEGS_MODE,
     "",
     "WL_FN WL_FID_DEAD(WL_SIG) {",
@@ -814,14 +1004,19 @@ function renderBendTablesC(p: Comp.CProgram, rt: SplitRuntime, ids: IdTable): st
   ].join("\n");
 }
 
-function renderBendRtC(p: Comp.CProgram, rt: SplitRuntime, ids: IdTable): string {
-  const scanned = newScannedIds();
-  scanTextInto(rt.errImpl, scanned);
-  scanTextInto(rt.extractedImpls, scanned);
-  scanTextInto(rt.postSegs, scanned);
-  scanTextInto(p.reqs, scanned);
-  scanTextInto(rt.mainSection, scanned);
-  const idDefs = emitIdDefines(scanned.cids, scanned.fids, ids);
+function renderBendRtC(
+  p: Comp.CProgram,
+  rt: SplitRuntime,
+  ids: IdTable,
+  statBinary: boolean,
+): string {
+  // Emit all CID_* and FID_* macros into bend_rt.c (compiled once) so foreign
+  // C effects in p.reqs can freely use preprocessor token-pasting macros
+  // (e.g. CID_Foo_##name) that a lexical token scanner cannot detect.
+  const idDefs = emitIdDefines(ids.cids.keys(), ids.fids.keys(), ids);
+  const statExtern = statBinary
+    ? "extern BEND_VIS const unsigned char STAT_IMG[];"
+    : "extern BEND_VIS const u64 STAT_IMG[];";
 
   const workLoop = [
     "FAR Term work_loop(Env e, DEV Term* sp, Term t, u32 seq);",
@@ -838,6 +1033,8 @@ function renderBendRtC(p: Comp.CProgram, rt: SplitRuntime, ids: IdTable): string
     rt.hostHeaders.trimEnd(),
     "",
     '#include "bend_rt.h"',
+    "",
+    statExtern,
     "",
     ...idDefs,
     ...(idDefs.length > 0 ? [""] : []),
@@ -989,7 +1186,7 @@ function renderShard(
   const wlDecls = [...refSegFids]
     .filter((f) => !HEADER_IDS.has(f))
     .sort()
-    .map((f) => `extern WL_FN WL_${f}(WL_SIG);`);
+    .map((f) => `extern WL_DECL WL_${f};`);
 
   const extSpinDecls = [...extSpins].sort().map((fid) => {
     const spin = spinByFid.get(fid)!;
@@ -1044,6 +1241,10 @@ export function compile_book_split(
     opts.maxShardLines ?? DEFAULT_MAX_SHARD_LINES,
     "maxShardLines",
   );
+  const maxShardBytes = validatePositiveInt(
+    opts.maxShardBytes ?? DEFAULT_MAX_SHARD_BYTES,
+    "maxShardBytes",
+  );
   const maxShardSegs = validatePositiveInt(
     opts.maxShardSegs ?? DEFAULT_MAX_SHARD_SEGS,
     "maxShardSegs",
@@ -1051,7 +1252,7 @@ export function compile_book_split(
   const p = Comp.c_program(book);
   const rt = splitRuntime(p.raw);
   const ids = assignIds(p, opts.prevIds);
-  const shards = buildShards(p, maxShardLines, maxShardSegs);
+  const shards = buildShards(p, maxShardLines, maxShardBytes, maxShardSegs);
 
   // Determine which spins are called from another shard (those get hidden
   // external linkage; shard-local spins remain static inline / FAR).
@@ -1082,17 +1283,23 @@ export function compile_book_split(
   const entryFids = new Set(p.entries.map((e) => e.fid));
   const tabIndices = new Set(p.tabs.map(([, i]) => `TAB_${i}`));
 
-  const files = new Map<string, string>();
-  const putFile = (name: string, content: string) => {
+  const files = new Map<string, string | Uint8Array>();
+  const putFile = (name: string, content: string | Uint8Array) => {
     if (files.has(name)) {
       throw new Error(`comp_split: duplicate generated filename '${name}'`);
     }
     files.set(name, content);
   };
 
+  const stat = renderBendStat(p, ids);
   putFile("bend_rt.h", renderBendRtH(p, rt, ids));
-  putFile("bend_tables.c", renderBendTablesC(p, rt, ids));
-  putFile("bend_rt.c", renderBendRtC(p, rt, ids));
+  putFile("bend_tables.c", renderBendTablesC(p, ids));
+  putFile("bend_entry.c", renderBendEntryC(rt, ids));
+  putFile("bend_stat.c", stat.cSource);
+  if (stat.binBytes !== null) {
+    putFile("bend_stat.bin", stat.binBytes);
+  }
+  putFile("bend_rt.c", renderBendRtC(p, rt, ids, stat.binBytes !== null));
   if (p.bangs > 0) {
     putFile("bend_dev.c", renderBendDevC(p, ids));
   }
@@ -1108,7 +1315,13 @@ export function compile_book_split(
   const splitIds: SplitIds = { cids: ids.cids, fids: ids.fids };
   putFile("bend_ids.json", formatSplitIds(splitIds));
 
-  const sources = ["bend_rt.c", "bend_tables.c", ...shards.map((s) => s.file)];
+  const sources = [
+    "bend_rt.c",
+    "bend_tables.c",
+    "bend_entry.c",
+    "bend_stat.c",
+    ...shards.map((s) => s.file),
+  ];
   return { files, sources, ids: splitIds, bangs: p.bangs };
 }
 
@@ -1244,17 +1457,33 @@ export async function build_split_dir(
     }
   };
 
-  const jobs = Math.max(1, Math.min(sources.length, os.availableParallelism()));
-  const objs = sources.map((s) => path.join(dir, s + ".o"));
+  // Schedule largest TUs first (LPT) so stragglers start immediately across cores.
+  const ordered = sources
+    .map((src) => ({ src, size: lstatOrNull(path.join(dir, src))?.size ?? 0 }))
+    .sort((a, b) => b.size - a.size || (a.src < b.src ? -1 : a.src > b.src ? 1 : 0))
+    .map((e) => e.src);
+
+  const jobs = Math.max(1, Math.min(ordered.length, os.availableParallelism()));
+  const objs = ordered.map((s) => path.join(dir, s + ".o"));
   let next = 0;
   let failed: string | null = null;
   const worker = async (): Promise<void> => {
     while (failed === null) {
       const i = next++;
-      if (i >= sources.length) return;
-      const src = sources[i];
+      if (i >= ordered.length) return;
+      const src = ordered[i];
       const extra = src === "bend_rt.c" ? [...objc, ...rtGpuCompile] : [];
-      const args = [...extra, "-std=c11", "-O3", "-c", path.join(dir, src), "-o", objs[i]];
+      const args = [
+        ...extra,
+        "-std=c11",
+        "-O3",
+        "-mllvm",
+        "-enable-tail-merge=false",
+        "-c",
+        path.join(dir, src),
+        "-o",
+        objs[i],
+      ];
       const code = await runProc(cc, args);
       if (code !== 0 && failed === null) {
         failed = src;
