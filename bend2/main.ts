@@ -22,6 +22,7 @@ import type { BunPlugin } from "bun";
 
 import * as Bend from "./bend.ts";
 import * as Comp from "./comp.ts";
+import * as CompSplit from "./comp_split.ts";
 import * as Safe from "./safe.ts";
 
 // Main
@@ -40,6 +41,8 @@ const BUILD = "+poc.7";
 const USAGE = [
   ["bend <file.bend> [args]", "check the file, then run main with args"],
   ["bend <file.bend> -o <out>", "build a binary, or C, JS, .mjs or BendTT by extension"],
+  ["bend <file.bend> --c-dir [--ids <ids.json>] -o <dir>", "emit per-module split C files into <dir>"],
+  ["bend <file.bend> --split-c [--ids <ids.json>] -o <bin>", "build a binary in parallel from split C files"],
   ["bend <file.bend> --check-only [--allow-unsafe]", "check imports; optionally permit unsafe assumptions, not foreign code"],
   ["bend <file.bend> --verdict", "check it, then recheck it with the proven kernel"],
   ["bend <file.bend> --publish [<name>@<version>]", "publish the file and its imports; a name needs login"],
@@ -246,6 +249,9 @@ async function cli_file(args: string[]): Promise<void> {
   let verdict = false;
   let checkup = false;
   let publish = false;
+  let cDir = false;
+  let splitC = false;
+  let idsFile: string | undefined;
   let named: string | undefined;
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
@@ -259,6 +265,13 @@ async function cli_file(args: string[]): Promise<void> {
       verdict = true;
     } else if (a === "--checkup") {
       checkup = true;
+    } else if (a === "--c-dir") {
+      cDir = true;
+    } else if (a === "--split-c") {
+      splitC = true;
+    } else if (a === "--ids") {
+      i += 1;
+      idsFile = args[i] ?? cli_fail("--ids needs a file");
     } else if (a === "--publish") {
       publish = true;
       if (args[i + 1]?.includes("@")) {
@@ -285,6 +298,15 @@ async function cli_file(args: string[]): Promise<void> {
   }
   if (allowUnsafe && (!only || verdict)) {
     cli_fail("--allow-unsafe requires --check-only, not --verdict");
+  }
+  if (cDir && splitC) {
+    cli_fail("--c-dir and --split-c cannot be combined");
+  }
+  if (idsFile !== undefined && !cDir && !splitC) {
+    cli_fail("--ids requires --c-dir or --split-c");
+  }
+  if ((cDir || splitC) && (outs.length === 0 || only || verdict || checkup || publish || file.endsWith(".html"))) {
+    cli_fail((cDir ? "--c-dir" : "--split-c") + " requires -o and takes no check/publish/bundle option");
   }
   if (file.endsWith(".html") && (outs.length !== 1 || only || verdict
     || checkup || publish || argv.length !== 0)) {
@@ -325,9 +347,11 @@ async function cli_file(args: string[]): Promise<void> {
     }
     const ins = new Set([...seen.keys(), ...Object.values(book.tlds).flatMap((t) =>
       t.$ === "Def" && t.i !== undefined ? t.i.map(path_real) : [])]);
+    const prevIds = idsFile === undefined ? undefined
+      : CompSplit.parseSplitIds(fs.readFileSync(idsFile, "utf8"));
     const outputs = new Map<string, string>();
     for (const out of outs) {
-      const binary = !/\.(mjs|c?js|c|bendtt)$/.test(out);
+      const binary = !cDir && !/\.(mjs|c?js|c|bendtt)$/.test(out);
       const full = path.resolve(out);
       const at = path.join(path_real(path.dirname(full)), path.basename(full));
       for (const key of binary ? [at, at + ".gpu"] : [at]) {
@@ -336,6 +360,19 @@ async function cli_file(args: string[]): Promise<void> {
           cli_fail("-o " + out + " conflicts with -o " + other);
         }
         outputs.set(key, out);
+      }
+      if (cDir) {
+        if (/\.(mjs|c?js|c|bendtt)$/.test(out)) {
+          cli_fail("--c-dir writes a directory, not a single file: " + out);
+        }
+        const realOut = path_real(out);
+        if (ins.has(realOut) || (fs.existsSync(realOut) && !fs.statSync(realOut).isDirectory())) {
+          cli_fail("-o " + out + " is a file, not a directory");
+        }
+        continue;
+      }
+      if (splitC && !binary) {
+        cli_fail("--split-c builds a binary; use --c-dir to emit a C directory");
       }
       if (output_conflicts(out, ins)) {
         cli_fail("-o " + out + " is a file the program reads, or a directory");
@@ -347,7 +384,7 @@ async function cli_file(args: string[]): Promise<void> {
       }
     }
     for (const out of outs) {
-      cli_emit(book, out);
+      await cli_emit(book, out, cDir, splitC, prevIds, ins);
     }
   } catch (e) {
     cli_say(2, book_err(e) + "\n");
@@ -416,7 +453,19 @@ function output_conflicts(out: string, ins: Set<string>): boolean {
     || [...ins].some((input) => same_file(at, input))));
 }
 
-function cli_emit(book: Bend.Book, out: string): void {
+async function cli_emit(
+  book: Bend.Book,
+  out: string,
+  cDir = false,
+  splitC = false,
+  prevIds?: CompSplit.SplitIds,
+  ins?: ReadonlySet<string>,
+): Promise<void> {
+  if (cDir) {
+    const split = CompSplit.compile_book_split(book, { prevIds });
+    CompSplit.write_split_dir(out, split.files, ins);
+    return;
+  }
   if (out.endsWith(".mjs")) {
     fs.writeFileSync(out, Comp.js_lib(book, true));
   } else if (/\.c?js$/.test(out)) {
@@ -431,10 +480,17 @@ function cli_emit(book: Bend.Book, out: string): void {
   } else {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bend-"));
     try {
-      const c = path.join(dir, path.basename(out) + ".c");
-      fs.writeFileSync(c, Comp.compile_book(book));
-      Bun.gc(true);
-      cli_build(out, c);
+      if (splitC) {
+        const split = CompSplit.compile_book_split(book, { prevIds });
+        CompSplit.write_split_dir(dir, split.files);
+        Bun.gc(true);
+        await CompSplit.build_split_dir(out, dir, split.sources, cc_find, cli_say);
+      } else {
+        const c = path.join(dir, path.basename(out) + ".c");
+        fs.writeFileSync(c, Comp.compile_book(book));
+        Bun.gc(true);
+        cli_build(out, c);
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
