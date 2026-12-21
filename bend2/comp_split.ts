@@ -1204,7 +1204,7 @@ function renderShard(
   for (const spin of shard.spins) {
     const { qual, sig } = parseSpinHead(spin.head!);
     if (exportedSpins.has(spin.fid)) {
-      const vis = qual === "FAR" ? "BEND_RT_FAR" : "BEND_VIS";
+      const vis = qual === "FAR" ? "BEND_RT_FAR" : "extern BEND_VIS inline";
       localSpinDecls.push(`${vis} ${sig};`);
       localSpinBodies.push([`${vis} ${sig} {`, ...spin.lines.slice(1)].join("\n"));
     } else {
@@ -1543,7 +1543,7 @@ export async function build_split_dir(
           "-O3",
           "-flto=thin",
           "-Wl,-mllvm,-enable-tail-merge=false",
-          "-Wl,-mllvm,-import-instr-limit=300",
+          "-Wl,-mllvm,-import-instr-limit=600",
         ]
       : [
           "-O3",
@@ -1552,7 +1552,7 @@ export async function build_split_dir(
           "-Wl,--lto-O3",
           `-Wl,--thinlto-jobs=${jobs}`,
           "-Wl,-mllvm,-enable-tail-merge=false",
-          "-Wl,-mllvm,-import-instr-limit=300",
+          "-Wl,-mllvm,-import-instr-limit=600",
         ];
 
   const linkArgs = [
